@@ -1,0 +1,14 @@
+listen_https = "0.0.0.0:443"
+listen_http = "0.0.0.0:80"
+listen_control = "10.200.0.1:7444"
+public_agent_addr = "203.0.113.10:443"
+cert_path = "/etc/nexo/edge.crt"
+key_path = "/etc/nexo/edge.key"
+control_secret = "change-me-64-hex"
+max_public_conns_per_tunnel = 128
+max_pending_conns = 256
+max_pending_per_ip = 32
+idle_timeout_secs = 600
+handshake_timeout_secs = 10
+auth_fail_limit = 5
+auth_fail_window_secs = 60
