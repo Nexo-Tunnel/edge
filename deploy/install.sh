@@ -41,6 +41,7 @@ cert_path = "/etc/nexo/edge.crt"
 key_path = "/etc/nexo/edge.key"
 control_secret = "${SECRET}"
 max_public_conns_per_tunnel = 128
+max_public_conns_per_ip = 32
 max_pending_conns = 256
 max_pending_per_ip = 32
 idle_timeout_secs = 600

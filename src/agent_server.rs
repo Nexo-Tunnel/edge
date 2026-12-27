@@ -5,18 +5,69 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::future::poll_fn;
-use nexo_proto::{AUTH_FRAME_LEN, AuthFrame, AuthStatus, hash_secret};
+use nexo_proto::{AUTH_FRAME_LEN, AuthFrame, AuthStatus, StreamKind, StreamOpen, hash_secret};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
-use tokio_util::compat::TokioAsyncReadCompatExt;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use yamux::{Connection, Mode};
 
-use crate::state::{AgentHandle, AppState, StreamRequest, TunnelRuntime, unix_now};
+use crate::state::{AgentHandle, AppState, StreamRequest, TunnelConfig, TunnelRuntime, unix_now};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Without keepalive a link that silently dies is never noticed by the side
+/// that is only waiting to read.
+pub fn detect_dead_peer(tcp: &tokio::net::TcpStream) -> io::Result<()> {
+    let socket = socket2::SockRef::from(tcp);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(60)))?;
+    Ok(())
+}
+
+/// Asks the connected agent for a stream to a name that cannot exist. A live
+/// agent closes it right away; a dead link never answers.
+async fn agent_answers(agent: &AgentHandle) -> bool {
+    let probe = async {
+        let (resp, opened) = oneshot::channel();
+        let host = "probe.invalid".to_string();
+        agent
+            .tx
+            .send(StreamRequest {
+                host: host.clone(),
+                port: 1,
+                kind: StreamKind::Tcp,
+                resp,
+            })
+            .await
+            .ok()?;
+        let mut stream = opened.await.ok()?.ok()?.compat();
+        let open = StreamOpen {
+            host,
+            port: 1,
+            kind: StreamKind::Tcp,
+        };
+        stream.write_all(&open.encode().ok()?).await.ok()?;
+        stream.flush().await.ok()?;
+        // A refusal (end of stream or reset) is an answer too.
+        let _ = stream.read(&mut [0u8; 1]).await;
+        Some(())
+    };
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, probe).await,
+        Ok(Some(()))
+    )
+}
 
 async fn send_status<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &mut TlsStream<S>,
@@ -62,16 +113,37 @@ where
         return Ok(());
     };
 
-    // Hold the agent slot lock while validating the config: this closes the
-    // race where a token rotation/disable could miss a session that validated
-    // the old hash before the sync and inserted its handle afterwards.
+    let candidate_hash = hash_secret(&frame.secret);
+    let authorized =
+        |cfg: &TunnelConfig| cfg.enabled && ct_eq_hex(&cfg.token_hash, &candidate_hash);
+    if !authorized(&tunnel.config.read().unwrap()) {
+        state.record_auth_failure(peer_ip);
+        send_status(&mut tls, AuthStatus::AuthFailed).await;
+        return Ok(());
+    }
+
+    // One agent per tunnel. A newcomer with the right token takes over only if
+    // the current one stopped answering, as happens when its address changes.
+    let current = tunnel.agent.lock().await.clone();
+    let dead = match &current {
+        Some(agent) if !agent_answers(agent).await => Some(agent.conn_id),
+        _ => None,
+    };
+
+    // Hold the agent slot lock while validating the config again: this closes
+    // the race where a token rotation/disable could miss a session that
+    // validated the old hash before the sync and inserted its handle afterwards.
     let mut slot = tunnel.agent.lock().await;
     let cfg = tunnel.config.read().unwrap().clone();
-    let candidate_hash = hash_secret(&frame.secret);
-    let valid = ct_eq_hex(&cfg.token_hash, &candidate_hash);
-    if slot.is_some() || !valid || !cfg.enabled {
+    if dead.is_some()
+        && slot.as_ref().map(|agent| agent.conn_id) == dead
+        && let Some(stale) = slot.take()
+    {
+        tracing::warn!(tunnel = %tunnel_id, "replacing an agent that stopped answering");
+        stale.cancel.cancel();
+    }
+    if slot.is_some() || !authorized(&cfg) {
         drop(slot);
-        state.record_auth_failure(peer_ip);
         send_status(&mut tls, AuthStatus::AuthFailed).await;
         return Ok(());
     }

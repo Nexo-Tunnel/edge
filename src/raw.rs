@@ -130,6 +130,9 @@ async fn udp_session(
     let Ok(_permit) = tunnel.slots.clone().try_acquire_owned() else {
         return Ok(());
     };
+    let Some(_ip_slot) = tunnel.try_enter_ip(peer.ip()) else {
+        return Ok(());
+    };
     let _connection = tunnel.enter_connection();
 
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
