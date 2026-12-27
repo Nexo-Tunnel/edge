@@ -6,6 +6,10 @@ services to the internet:
 - `:443` — HTTPS passthrough by TLS SNI and agent ingress (ALPN `nexo-agent/1`)
 - `:80` — HTTP routing by `Host`
 - `public_port` per tunnel — raw TCP and UDP listeners
+- each source address may hold at most `max_public_conns_per_ip` (default 32)
+  of a tunnel's `max_public_conns_per_tunnel` public connections
+- one agent per tunnel: a second one with the same token takes over only if the
+  connected one stops answering
 - internal control API bound to the WireGuard IP (`10.200.0.1:7444`)
 
 ## Deployment

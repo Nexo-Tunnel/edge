@@ -427,6 +427,39 @@ async fn edge_agent_http_sni_roundtrip_auth_and_lifecycle() {
 }
 
 #[tokio::test]
+async fn silent_agent_is_replaced_by_a_new_one() {
+    let h = Harness::start().await;
+    let echo = spawn_echo().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let secret = [7u8; 32];
+    let d = desired(&id, &hash_secret(&secret), "app.example.com", echo, true);
+    h.sync(vec![d.clone()]).await;
+    let token = h.token(&id, &secret);
+
+    let _silent = support::connect_silent(&token).await;
+    wait_online(&h, &d).await;
+
+    let cancel = CancellationToken::new();
+    let agent_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let _ = support::run(&token, agent_cancel).await;
+    });
+    // The edge gives the silent agent 5 s before handing over.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    let mut client = TcpStream::connect(h.http_addr).await.unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n";
+    client.write_all(request).await.unwrap();
+    let mut buf = vec![0u8; 128];
+    let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], request);
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn raw_tcp_and_udp_forwarding_and_bind_error() {
     let h = Harness::start().await;
     let tcp_echo = spawn_echo().await;

@@ -135,10 +135,30 @@ pub struct TunnelRuntime {
     pub bind_error: Mutex<Option<String>>,
     pub stats: Arc<Stats>,
     pub slots: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+/// One public connection counted against its source address.
+pub struct IpSlot {
+    ip: IpAddr,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut map = self.per_ip.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl TunnelRuntime {
-    pub fn new(desired: &TunnelDesired, max_connections: usize) -> Self {
+    pub fn new(desired: &TunnelDesired, max_connections: usize, max_per_ip: usize) -> Self {
         Self {
             id: desired.id.clone(),
             config: RwLock::new(TunnelConfig {
@@ -155,7 +175,23 @@ impl TunnelRuntime {
             bind_error: Mutex::new(None),
             stats: Arc::new(Stats::default()),
             slots: Arc::new(Semaphore::new(max_connections)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: max_per_ip.max(1),
         }
+    }
+
+    /// None when this address already holds its share of the tunnel.
+    pub fn try_enter_ip(&self, ip: IpAddr) -> Option<IpSlot> {
+        let mut map = self.per_ip.lock().unwrap();
+        let count = map.entry(ip).or_insert(0);
+        if *count >= self.max_per_ip {
+            return None;
+        }
+        *count += 1;
+        Some(IpSlot {
+            ip,
+            per_ip: self.per_ip.clone(),
+        })
     }
 
     pub fn enter_connection(self: &Arc<Self>) -> ConnectionGuard {
@@ -434,6 +470,7 @@ impl AppState {
                 Arc::new(TunnelRuntime::new(
                     desired,
                     self.config.max_public_conns_per_tunnel,
+                    self.config.max_public_conns_per_ip,
                 ))
             })
             .clone()
@@ -458,6 +495,32 @@ mod tests {
             ..Default::default()
         };
         AppState::new(config, String::new())
+    }
+
+    #[test]
+    fn tunnel_limits_connections_per_ip() {
+        let desired = TunnelDesired {
+            id: "t".into(),
+            token_hash: String::new(),
+            target_host: "web".into(),
+            target_port: 80,
+            protocol: Protocol::Tcp,
+            hostname: None,
+            public_port: Some(20000),
+            enabled: true,
+        };
+        let tunnel = TunnelRuntime::new(&desired, 8, 2);
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        let first = tunnel.try_enter_ip(ip).expect("first");
+        let _second = tunnel.try_enter_ip(ip).expect("second");
+        assert!(tunnel.try_enter_ip(ip).is_none(), "per-ip cap");
+        assert!(
+            tunnel
+                .try_enter_ip("203.0.113.2".parse().unwrap())
+                .is_some()
+        );
+        drop(first);
+        assert!(tunnel.try_enter_ip(ip).is_some(), "slot released");
     }
 
     #[test]

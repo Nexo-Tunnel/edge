@@ -103,10 +103,21 @@ pub async fn run(token: &str, cancel: CancellationToken) {
     }
 }
 
-async fn connect_once(
+/// Logs in and stops there: the edge sees an agent that never answers.
+pub async fn connect_silent(token: &str) -> impl Sized + use<> {
+    let decoded = decode_token(token).expect("valid token");
+    authenticate(&decoded)
+        .await
+        .expect("handshake")
+        .expect("accepted")
+}
+
+async fn authenticate(
     decoded: &nexo_proto::DecodedToken,
-    cancel: CancellationToken,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    Option<tokio_rustls::client::TlsStream<TcpStream>>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier_provider = provider.clone();
@@ -135,8 +146,18 @@ async fn connect_once(
     let mut status = [0u8; 1];
     tls.read_exact(&mut status).await?;
     if AuthStatus::from_u8(status[0]) != Some(AuthStatus::Ok) {
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(tls))
+}
+
+async fn connect_once(
+    decoded: &nexo_proto::DecodedToken,
+    cancel: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(tls) = authenticate(decoded).await? else {
+        return Ok(());
+    };
     let mut conn = Connection::new(tls.compat(), Config::default(), Mode::Server);
     loop {
         enum Event {

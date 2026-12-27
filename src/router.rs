@@ -119,6 +119,7 @@ async fn handle_https(
         .iter()
         .any(|proto| proto == std::str::from_utf8(AGENT_ALPN).unwrap_or(""))
     {
+        agent_server::detect_dead_peer(&stream)?;
         let prefixed = PrefixedStream::new(info.raw, stream);
         agent_server::handle_connection(prefixed, peer_ip, state, acceptor, ingress).await?;
         return Ok(());
@@ -261,6 +262,10 @@ pub(crate) async fn forward_to_tunnel(
         return Ok(());
     };
     let Ok(_permit) = tunnel.slots.clone().try_acquire_owned() else {
+        return Ok(());
+    };
+
+    let Some(_ip_slot) = tunnel.try_enter_ip(public.peer_addr()?.ip()) else {
         return Ok(());
     };
 
